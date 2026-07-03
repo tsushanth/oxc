@@ -1,4 +1,5 @@
 use oxc_ecmascript::side_effects::PropertyReadSideEffects;
+use oxc_span::SourceType;
 
 use crate::{
     CompressOptions, CompressOptionsUnused, TreeShakeOptions, default_options, test, test_options,
@@ -751,8 +752,10 @@ fn test_property_write_side_effects() {
         &options,
     );
 
-    // Should keep if the assignment RHS has side effects
-    test_same_options("function A() {} A.foo = sideEffect();", &options);
+    // Assignment RHS with side effects: the RHS is hoisted, the write dropped
+    // (same as the default path — see
+    // `test_drop_write_only_property_assignments_by_default`).
+    test_options("function A() {} A.foo = sideEffect();", "sideEffect();", &options);
 
     // Property assignment on global (not local binding) should be kept
     test_same_options("globalObj.foo = 1;", &options);
@@ -913,10 +916,135 @@ fn test_property_write_side_effects() {
     //     &options,
     // );
 
-    // Default options (property_write_side_effects: true) should NOT drop these
+    // Default options (property_write_side_effects: true) also drop these now —
+    // see `test_drop_write_only_property_assignments_by_default`.
     let default_opts =
         CompressOptions { unused: CompressOptionsUnused::Remove, ..CompressOptions::smallest() };
-    test_same_options("function A() {} A.from = () => {};", &default_opts);
+    test_options("function A() {} A.from = () => {};", "", &default_opts);
+}
+
+#[test]
+fn test_drop_write_only_property_assignments_by_default() {
+    // Under DEFAULT options (`property_write_side_effects: true` untouched —
+    // that stays rolldown's tree-shaking knob), full-minify mode drops property
+    // assignments whose base is a provably-unused, fresh, non-escaping local
+    // binding (terser parity). See `docs/ASSUMPTIONS.md`.
+    let options =
+        CompressOptions { unused: CompressOptionsUnused::Remove, ..CompressOptions::smallest() };
+
+    // Headline: one `displayName` write must not keep an entire module alive.
+    // (The `(function(){...})()` wrapper itself survives only because plain-
+    // function IIFE inlining is a separate, pre-existing limitation —
+    // `substitute_iife_call` unwraps arrow bodies only.)
+    test_options(
+        "(function() { var r = require('react'); var o = function(e, t) { return r.create(e, t); }; o.displayName = 'X'; })();",
+        "(function() { require('react'); })();",
+        &options,
+    );
+    test_options(
+        "(() => { var r = require('react'); var o = function(e, t) { return r.create(e, t); }; o.displayName = 'X'; })();",
+        "require('react');",
+        &options,
+    );
+
+    // Pure RHS: the whole statement drops, for every fresh-value init shape.
+    test_options("var o = {}; o.x = 1;", "", &options);
+    test_options("var o = []; o.x = 1;", "", &options);
+    test_options("var o = () => {}; o.x = 1;", "", &options);
+    test_options("var o = function() {}; o.x = 1;", "", &options);
+    test_options("var o = class {}; o.x = 1;", "", &options);
+    test_options("function o() {} o.x = 1;", "", &options);
+
+    // Impure RHS: the RHS is hoisted in place, the write dropped.
+    test_options("var o = {}; o.x = impure();", "impure();", &options);
+
+    // Value position: a plain assignment's value IS the RHS value.
+    test_options("var o = {}; use(o.x = impure());", "use(impure());", &options);
+
+    // Computed keys: literal string/number keys are safe...
+    test_options("var o = {}; o['x'] = 1;", "", &options);
+    test_options("var o = {}; o[0] = 1;", "", &options);
+    // ...but expression keys could evaluate to `"__proto__"` (installing
+    // setters) or have their own effects, and `__proto__` itself never drops.
+    test_same_options("var o = {}; o[k()] = 1;", &options);
+    test_same_options("var o = {}; o[b] = 1;", &options);
+    test_same_options("var o = {}; o.__proto__ = x;", &options);
+    test_options("var o = {}; o['__proto__'] = x;", "var o = {}; o.__proto__ = x;", &options);
+
+    // Escapes: any non-member-write use of the binding blocks the drop.
+    test_options("var o = {}; o.x = 1; use(o);", "var o = {}; o.x = 1, use(o);", &options);
+    test_same_options("var o = {}; o.x = o;", &options);
+    test_same_options("var o = {}; o.x = () => o;", &options);
+    test_same_options("export var o = {}; o.x = 1;", &options);
+
+    // Read-modify interference (hazard): compound/logical/update ops READ the
+    // property, so sibling plain writes must survive — dropping
+    // `o.x = { valueOf: f }` would delete the observable `f()` call from
+    // `+=`'s coercion.
+    test_options(
+        "var o = {}; o.x = { valueOf: f }; o.x += 1;",
+        "var o = {}; o.x = { valueOf: f }, o.x += 1;",
+        &options,
+    );
+    test_same_options("var o = {}; o.x += 1;", &options);
+    test_options("var o = {}; o.y ||= 2; o.x = 1;", "var o = {}; o.y ||= 2, o.x = 1;", &options);
+    test_options("var o = {}; o.x++; o.y = 1;", "var o = {}; o.x++, o.y = 1;", &options);
+    // Formed-compound staleness: the loop rewrites `o.y = o.y + 1` to
+    // `o.y += 1` (dropping the plain read that blocked the counts predicate);
+    // the hazard set must still block the sibling plain write.
+    test_options(
+        "var o = {}; o.x = evil; o.y = o.y + 1;",
+        "var o = {}; o.x = evil, o.y += 1;",
+        &options,
+    );
+
+    // Chained-write base (hazard): dropping `a.b = {}` while `a.b.c = 1`
+    // survives would throw at runtime.
+    test_options("var a = {}; a.b = {}; a.b.c = 1;", "var a = {}; a.b = {}, a.b.c = 1;", &options);
+
+    // `__proto__` write in a hoisted function runs before the property write —
+    // the hazard scan is execution-order independent (unlike the per-pass
+    // `proto_write_symbols` used by the opt-in path).
+    test_options(
+        "const obj = {}; f(); obj.a = 1; function f() { obj.__proto__ = { set a(v) { console.log(v); } }; }",
+        "const obj = {}; f(), obj.a = 1; function f() { obj.__proto__ = { set a(v) { console.log(v); } }; }",
+        &options,
+    );
+
+    // Single-level `delete` neither reads the property nor triggers setters:
+    // the plain write drops, the delete stays.
+    test_options("var o = {}; o.x = 1; delete o.x;", "var o = {}; delete o.x;", &options);
+    // Chained delete reads the intermediate object — everything stays.
+    test_options(
+        "var a = {}; a.b = {}; delete a.b.c;",
+        "var a = {}; a.b = {}, delete a.b.c;",
+        &options,
+    );
+
+    // Setter observation via the object itself: not a fresh value.
+    test_same_options("class A { static set foo(v) { console.log(v); } } A.foo = 1;", &options);
+    test_same_options("var o = { set x(v) { console.log(v) } }; o.x = 1;", &options);
+
+    // Gates.
+    // Script-mode top-level vars are global state.
+    test_same_options_source_type(
+        "var o = {}; o.x = 1;",
+        SourceType::cjs().with_script(true),
+        &options,
+    );
+    // Direct eval can observe anything.
+    test_options(
+        "export function f() { var o = {}; o.x = 1; eval(''); }",
+        "export function f() { var o = {}; o.x = 1, eval(''); }",
+        &options,
+    );
+    // unused: Keep (default_options()) / KeepAssign keep the write.
+    test_same("function A() {} A.from = () => {};");
+    let keep_assign = CompressOptions {
+        unused: CompressOptionsUnused::KeepAssign,
+        ..CompressOptions::smallest()
+    };
+    test_same_options("function A() {} A.from = () => {};", &keep_assign);
 }
 
 #[test]

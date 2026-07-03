@@ -778,14 +778,23 @@ impl<'a> PeepholeOptimizations {
         false
     }
 
-    /// Try to remove a member expression assignment (e.g. `A.from = () => {}`).
-    /// Checks side-effect analysis (respects `property_write_side_effects`) and
-    /// verifies the root object is an unused local binding.
-    fn remove_unused_member_assignment(e: &Expression<'a>, ctx: &mut TraverseCtx<'a>) -> bool {
+    /// Try to remove a member expression assignment (e.g. `A.from = () => {}`)
+    /// whose root object is an unused local binding.
+    ///
+    /// Two paths:
+    /// - Opt-in (`property_write_side_effects: false`): the whole assignment is
+    ///   side-effect free, so `is_member_assign_to_unused_binding` alone decides.
+    /// - Default: property writes count as side effects in general, but a plain
+    ///   `=` write to a safe single-level member of a provably-unused fresh
+    ///   local is unobservable (terser parity) — unless the symbol carries a
+    ///   member-write hazard (compound/update/chained ops, potential
+    ///   `__proto__` setters). See `MinifierState::member_write_hazard_symbols`
+    ///   and `docs/ASSUMPTIONS.md`.
+    fn remove_unused_member_assignment(e: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) -> bool {
         if Self::keep_top_level_var_in_script_mode(ctx) {
             return false;
         }
-        let Expression::AssignmentExpression(assign_expr) = e else { unreachable!() };
+        let Expression::AssignmentExpression(assign_expr) = &*e else { unreachable!() };
 
         // Track `__proto__` and computed member writes before checking side effects.
         // Even if this expression has side effects and can't be removed, we need to
@@ -793,10 +802,85 @@ impl<'a> PeepholeOptimizations {
         // are preserved (the `__proto__` assignment may install setters).
         Self::track_proto_write(assign_expr, ctx);
 
-        if e.may_have_side_effects(ctx) {
+        let Some(symbol_id) = Self::resolve_member_assign_object_symbol(assign_expr, ctx) else {
+            return false;
+        };
+
+        if !e.may_have_side_effects(ctx) {
+            // Opt-in path (`property_write_side_effects: false`) — with a pure
+            // RHS the whole assignment is free; only the binding check remains.
+            return Self::is_member_assign_to_unused_binding(symbol_id, ctx);
+        }
+
+        // Default path. Full-minify only: in DCE (tree-shaking) mode rolldown
+        // owns `property_write_side_effects` as its opt-in knob.
+        if ctx.state.dce {
             return false;
         }
-        Self::is_member_assign_to_unused_binding(assign_expr, ctx)
+        if ctx.current_scope_flags().contains_direct_eval() {
+            return false;
+        }
+        let Expression::AssignmentExpression(assign_expr) = &*e else { unreachable!() };
+        // Compound / logical assignments READ the property (getters, coercion).
+        if assign_expr.operator != AssignmentOperator::Assign {
+            return false;
+        }
+        // Single-level member with a key that provably isn't `__proto__`.
+        if !Self::member_write_shape_is_safe(&assign_expr.left) {
+            return false;
+        }
+        if !Self::is_member_assign_to_unused_binding(symbol_id, ctx) {
+            return false;
+        }
+        // Program-wide, execution-order-independent hazards: another member op
+        // on this symbol reads the property or may install setters.
+        if ctx.state.member_write_hazard_symbols.contains(&symbol_id) {
+            return false;
+        }
+        if !assign_expr.right.may_have_side_effects(ctx) {
+            // Pure RHS: the statement-position caller drops the whole thing.
+            return true;
+        }
+        // Impure RHS: hoist it in place (take FIRST so surviving RHS refs stay
+        // live; `replace_expression`'s DropDiff walk then marks only the LHS
+        // refs dead). Safe in value positions too — a plain `=` assignment's
+        // value IS the RHS value.
+        let Expression::AssignmentExpression(assign_expr) = e else { unreachable!() };
+        let new_expr = assign_expr.right.take_in(ctx);
+        ctx.replace_expression(e, new_expr);
+        false
+    }
+
+    /// Whether a member assignment target is a single-level member write
+    /// (`o.x`, `o["x"]`, `o[0]`, `o.#x` — object is an identifier) whose key
+    /// provably isn't `"__proto__"` (which would swap the prototype chain and
+    /// could install setters). Non-literal computed keys (`o[k]`, `o[k()]`)
+    /// are unsafe: they may evaluate to `"__proto__"`.
+    fn member_write_shape_is_safe(target: &AssignmentTarget<'a>) -> bool {
+        match target {
+            AssignmentTarget::StaticMemberExpression(e) => {
+                matches!(e.object, Expression::Identifier(_)) && e.property.name != "__proto__"
+            }
+            AssignmentTarget::ComputedMemberExpression(e) => {
+                matches!(e.object, Expression::Identifier(_))
+                    && Self::member_key_is_safe(&e.expression)
+            }
+            AssignmentTarget::PrivateFieldExpression(e) => {
+                matches!(e.object, Expression::Identifier(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a computed member key provably isn't `"__proto__"`:
+    /// a string literal other than `"__proto__"`, or a number (whose string
+    /// coercion can never be `"__proto__"`).
+    pub(crate) fn member_key_is_safe(key: &Expression<'a>) -> bool {
+        match key {
+            Expression::StringLiteral(s) => s.value != "__proto__",
+            Expression::NumericLiteral(_) => true,
+            _ => false,
+        }
     }
 
     /// Track `__proto__` and computed member writes on local bindings.
@@ -851,20 +935,15 @@ impl<'a> PeepholeOptimizations {
 
     /// Check if a member expression assignment (e.g. `A.from = () => {}`) targets
     /// a local binding whose only references are property-write targets.
+    /// `symbol_id` is the resolved base-object symbol
+    /// (`resolve_member_assign_object_symbol`).
     ///
     /// Three conditions must hold:
     /// 1. The target is a single-level member expression (`A.foo`, not `a.b.c`)
     /// 2. ALL references to the symbol are member write targets
     /// 3. The symbol creates a fresh value (not an alias) and is not exported
     /// 4. The symbol has no `__proto__` member writes (which could install setters)
-    fn is_member_assign_to_unused_binding(
-        assign_expr: &AssignmentExpression<'a>,
-        ctx: &TraverseCtx<'a>,
-    ) -> bool {
-        let Some(symbol_id) = Self::resolve_member_assign_object_symbol(assign_expr, ctx) else {
-            return false;
-        };
-
+    fn is_member_assign_to_unused_binding(symbol_id: SymbolId, ctx: &TraverseCtx<'a>) -> bool {
         // If this symbol has `__proto__` or computed member writes, don't drop any
         // property writes — the `__proto__` assignment may have installed setters.
         if ctx.state.proto_write_symbols.contains(&symbol_id) {
