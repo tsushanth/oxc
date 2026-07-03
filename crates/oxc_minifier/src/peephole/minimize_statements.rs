@@ -30,13 +30,14 @@ fn dead_drop_mutates_ast(stmt: &Statement<'_>) -> bool {
             && decl.declarations.iter().all(|d| d.init.is_none() && d.type_annotation.is_none()))
 }
 
-/// Cap on how deep the early-return guard inversion re-minimizes a drained
-/// tail within a single pass. A flat chain of guards folds by recursing once
-/// per guard (see the guard arm in `handle_if_statement`), and flat input is
-/// not bounded by parse nesting, so generated code with a long run of
-/// sequential guards could otherwise overflow the stack. Beyond this depth the
-/// arm defers the remaining tail to the next global pass instead (still correct,
-/// just less folded).
+/// Cap on how deep `handle_if_statement` re-minimizes a drained tail within a
+/// single pass. Both tail-guard folds recurse once per guard on the drained
+/// remainder — `optimize_implicit_jump` (`if (c) return; REST` and the
+/// loop-`continue` form) and the statement-body guard inversion (`if (c) { X;
+/// return } REST`) — and a flat chain of such guards is not bounded by parse
+/// nesting, so generated code with a long run of them could otherwise overflow
+/// the stack. Beyond this depth the arm defers the remaining tail to the next
+/// global pass instead (still correct, just less folded).
 ///
 /// Kept deliberately low: a `minimize_statements` frame is several KB, and the
 /// minifier runs on worker threads whose stacks can be ~2 MB (or smaller), so
@@ -44,7 +45,7 @@ fn dead_drop_mutates_ast(stmt: &Statement<'_>) -> bool {
 /// already on the stack (empirically ~2000 levels overflow 8 MB, ~400 overflow
 /// 2 MB). 100 clears a 1 MB stack with margin and is far above any real guard
 /// chain, so real fixtures fold identically.
-const GUARD_INVERSION_MAX_DEPTH: u32 = 100;
+const IF_FOLD_MAX_DEPTH: u32 = 100;
 
 impl<'a> PeepholeOptimizations {
     /// `mangleStmts`: <https://github.com/evanw/esbuild/blob/v0.24.2/internal/js_ast/js_parser.go#L8788>
@@ -376,6 +377,26 @@ impl<'a> PeepholeOptimizations {
                 return true;
             }
             current = &c.alternate;
+        }
+        false
+    }
+
+    /// `true` when the left spine of `expr` is already a `||`/`&&` chain at the
+    /// cap. The logical-join merges (the absorb-merge below and the joins in
+    /// `try_minimize_if`) fold a run of `if (x) <jump>` statements into a single
+    /// left-associative chain; without a stop the chain grows with the input
+    /// width, and building/printing a deep binary expression recurses on its
+    /// depth and overflows. Mirrors `conditional_expression_count_exceeded` for
+    /// ternaries; the cap is far above any real chain, so real code is untouched.
+    pub(crate) fn logical_expression_count_exceeded(expr: &Expression<'a>) -> bool {
+        let mut depth = 0u16;
+        let mut current = expr;
+        while let Expression::LogicalExpression(e) = current {
+            depth += 1;
+            if depth == 500 {
+                return true;
+            }
+            current = &e.left;
         }
         false
     }
@@ -779,6 +800,11 @@ impl<'a> PeepholeOptimizations {
                 if let Some(Statement::IfStatement(prev_if_stmt)) = result.last_mut()
                     && prev_if_stmt.alternate.is_none()
                     && Self::jump_stmts_look_the_same(&prev_if_stmt.consequent, &if_stmt.consequent)
+                    // Stop growing the `||` chain past the cap so a long run of
+                    // identical-jump guards can't build an expression deep enough
+                    // to overflow. The current guard is left as a fresh statement,
+                    // which starts a new chain.
+                    && !Self::logical_expression_count_exceeded(&prev_if_stmt.test)
                 {
                     // "if (a) break c; if (b) break c;" => "if (a || b) break c;"
                     // "if (a) continue c; if (b) continue c;" => "if (a || b) continue c;"
@@ -851,7 +877,14 @@ impl<'a> PeepholeOptimizations {
                             ArenaVec::from_iter_in(drained_stmts, ctx)
                         };
 
-                        Self::minimize_statements(&mut body, ctx, depth);
+                        // Recurse to fold a nested guard chain in this pass, but
+                        // cap the depth: a flat chain becomes recursion depth and
+                        // is not bounded by parse nesting. Past the cap, leave the
+                        // tail unminimized (wrapped below) for the next global
+                        // pass — correct, just less folded, and it can't overflow.
+                        if depth < IF_FOLD_MAX_DEPTH {
+                            Self::minimize_statements(&mut body, ctx, depth + 1);
+                        }
                         let span = if body.is_empty() {
                             if_stmt.consequent.span()
                         } else {
@@ -963,7 +996,7 @@ impl<'a> PeepholeOptimizations {
                     } else {
                         ArenaVec::from_iter_in(drained_stmts, ctx)
                     };
-                    if depth < GUARD_INVERSION_MAX_DEPTH {
+                    if depth < IF_FOLD_MAX_DEPTH {
                         Self::minimize_statements(&mut else_body, ctx, depth + 1);
                     }
                     // A single statement needs no wrapping block: the scope guard
