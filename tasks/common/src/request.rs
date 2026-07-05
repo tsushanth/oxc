@@ -54,7 +54,7 @@ fn tls_config_from_env() -> Option<TlsConfig> {
     assert!(!certificates.is_empty(), "SSL_CERT_FILE {} contains no certificates", path.display());
     Some(
         TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
+            .provider(TlsProvider::Rustls)
             .root_certs(RootCerts::from(certificates))
             .build(),
     )
